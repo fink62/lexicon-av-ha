@@ -19,7 +19,7 @@ POWER_ATTEMPTS = 5
 APP_PAUSE = 300              # stay away after the Lexicon app took over
 RECONNECT_DELAYS = (5, 10, 30, 60)  # receiver unreachable
 IDLE_VERIFY = 30             # test the connection before a command if quiet
-CHECK_INTERVAL = 600         # full status check on the open connection
+CHECK_INTERVAL = 600         # sign of life: power query on the open connection
 
 # Boot sequence after power ON (all values in seconds)
 BOOT_TIME = 10               # relay clicks at ~6s, then stabilization

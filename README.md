@@ -250,7 +250,7 @@ every change on its own. The open connection does not block the Lexicon app.
 
 | Situation | Behavior |
 |-----------|----------|
-| Normal | Listen; full status check every 10 minutes |
+| Normal | Listen; one power query every 10 minutes as a sign of life |
 | App opened | Connection is taken over by the app; reconnect after 5 minutes |
 | Command from Home Assistant | Reconnect immediately, even if the app is active |
 | Receiver unreachable | Retry after 5, 10, 30, then every 60 seconds |
@@ -286,7 +286,7 @@ Standard `media_player` properties plus extra state attributes:
 - `sample_rate` — audio sample rate
 - `direct_mode` — stereo direct bypass status
 - `connection_status` — OK / App active / Connecting / Unreachable
-- `last_update` — time of the last full status check
+- `last_update` — time of the last full status query (after connecting and after power ON)
 
 ## Updating
 

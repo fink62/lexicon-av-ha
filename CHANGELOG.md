@@ -27,10 +27,12 @@ remote peer" after 30 seconds at the latest). A listening test on the RV-9 (2026
 - **App has the connection:** after being evicted, the integration stays away for 5 minutes,
   then reconnects and reads the full status. The last known state is kept in the meantime.
 - **Commands from Home Assistant** still have priority and reconnect immediately.
-- **Status check every 10 minutes** on the open connection; it never interrupts the app.
+- **Sign of life every 10 minutes:** one power query on the open connection, to notice a receiver
+  that lost power or network. It never interrupts the app.
 - **Receiver unreachable:** retries after 5, 10, 30 and then every 60 seconds.
 - `connection_status` is now `OK`, `App active`, `Connecting` or `Unreachable`.
-- `last_update` is the time of the last full status check.
+- `last_update` is the time of the last full status query (after connecting and after power ON).
+  It can be hours old although all values are up to date.
 - Selecting the source that is already active no longer switches again.
 
 ### Fixed

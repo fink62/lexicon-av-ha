@@ -290,15 +290,20 @@ class LexiconMediaPlayer(MediaPlayerEntity):
         self._synced = True
 
     async def _async_check(self, _now: datetime) -> None:
-        """Compare the status now and then, in case a report was missed.
+        """Make sure the receiver is still there; it reports all changes itself.
 
-        Uses the open connection only, so it never interrupts the app.
+        A receiver that lost power or network does not close the connection.
+        One power query over the open connection is enough to notice that, and
+        it neither interrupts the app nor resets the auto standby timer.
         """
         if self._client.link is not Link.CONNECTED or self._boot_task:
             return
         try:
-            if not await self._async_refresh():
+            is_on = await self._client.query_power()
+            if is_on is None:
                 self._client.reconnect()
+            elif is_on and not self._ready and self._boot_task is None:
+                await self._async_refresh()
         except LexiconError:
             pass
 

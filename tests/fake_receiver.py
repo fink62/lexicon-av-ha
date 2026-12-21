@@ -18,6 +18,7 @@ class FakeReceiver:
         self._dead = None  # connection that no longer gets answers
         self.toggles = 0
         self.rc5: list[int] = []
+        self.queries: list[int] = []
         self.connections = 0
         self.port = 0
         self._writer = None
@@ -101,6 +102,7 @@ class FakeReceiver:
 
     def _command(self, cc: int, data: bytes) -> None:
         if data == b"\xf0":
+            self.queries.append(cc)
             if not self.on and self.silent_in_standby:
                 return
             values = {

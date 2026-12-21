@@ -272,6 +272,29 @@ async def test_dead_connection_is_replaced(hass, start, receiver, monkeypatch):
     assert receiver.connections == 3 and receiver.volume == 51
 
 
+async def test_check_is_a_single_power_query(hass, start, receiver):
+    await start()
+    await until(is_ready(hass))
+    for on in (True, False):
+        receiver.power(on)
+        await asyncio.sleep(0.05)
+        receiver.queries.clear()
+        await entity(hass)._async_check(None)
+        assert receiver.queries == [0x00]
+    assert receiver.connections == 1
+
+
+async def test_check_corrects_a_missed_power_on(hass, start, receiver):
+    receiver.on = False
+    await start()
+    await until(lambda: attr(hass, "last_update"))
+    receiver.on = True  # without a report
+    await entity(hass)._async_check(None)
+    assert hass.states.get(ENTITY).state == "on"
+    await until(is_ready(hass))
+    assert receiver.toggles == 0
+
+
 async def test_check_never_interrupts_app(hass, start, receiver):
     await start()
     await until(is_ready(hass))
