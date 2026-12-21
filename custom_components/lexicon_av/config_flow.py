@@ -18,18 +18,14 @@ from .const import (
     DEFAULT_NAME,
     LEXICON_INPUTS,
 )
-from .lexicon_protocol import LexiconProtocol
+from .lexicon_protocol import async_test_connection
 
 _LOGGER = logging.getLogger(__name__)
 
 
 async def validate_connection(hass: HomeAssistant, host: str, port: int) -> bool:
     """Validate the connection to the Lexicon receiver."""
-    protocol = LexiconProtocol(host, port)
-    try:
-        return await protocol.connect()
-    finally:
-        await protocol.disconnect()
+    return await async_test_connection(host, port)
 
 
 class LexiconConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):

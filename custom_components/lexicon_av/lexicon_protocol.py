@@ -1,559 +1,315 @@
-"""Lexicon RS232/IP Protocol implementation for connect-per-operation model.
+"""Lexicon RS232/IP client that keeps one connection open and listens.
 
-v2.0.0: Designed for single-TCP-connection receiver constraint.
-The caller (media_player.py) manages connect/disconnect lifecycle.
+The receiver supports exactly ONE TCP connection and the newest one wins.
+It also reports every state change on its own to whoever is connected.
+Measured on an RV-9 (December 2026), this client therefore:
+
+- stays connected and passes on what the receiver reports (no polling),
+- reads a connection closed by the receiver as "the Lexicon app took over"
+  and stays away for APP_PAUSE seconds, so the app is not interrupted,
+- reconnects at once when Home Assistant has a command to send.
 """
 import asyncio
+from collections.abc import Callable, Coroutine
+from enum import StrEnum
 import logging
-from typing import Optional
+import time
+from typing import Any, NamedTuple
 
 from .const import (
-    PROTOCOL_START,
-    PROTOCOL_END,
-    PROTOCOL_ZONE1,
-    PROTOCOL_CMD_SIMULATE_RC5,
-    PROTOCOL_CMD_POWER,
-    PROTOCOL_CMD_VOLUME,
-    PROTOCOL_CMD_MUTE,
-    PROTOCOL_CMD_DIRECT_MODE,
-    PROTOCOL_CMD_DECODE_2CH,
-    PROTOCOL_CMD_DECODE_MCH,
-    PROTOCOL_CMD_CURRENT_SOURCE,
-    PROTOCOL_CMD_AUDIO_FORMAT,
-    PROTOCOL_CMD_SAMPLE_RATE,
-    PROTOCOL_DATA_LENGTH,
-    PROTOCOL_REQUEST,
+    APP_PAUSE,
+    CONNECT_TIMEOUT,
+    IDLE_VERIFY,
+    POWER_ATTEMPTS,
+    POWER_TIMEOUT,
     PROTOCOL_ANSWER_OK,
+    PROTOCOL_CMD_POWER,
+    PROTOCOL_CMD_SIMULATE_RC5,
+    PROTOCOL_END,
+    PROTOCOL_REQUEST,
+    PROTOCOL_START,
+    PROTOCOL_ZONE1,
     RC5_SYSTEM,
-    RC5_POWER_TOGGLE,
-    RC5_POWER_ON,
-    RC5_POWER_OFF,
-    RC5_VOLUME_UP,
-    RC5_VOLUME_DOWN,
-    RC5_MUTE_TOGGLE,
-    RC5_MUTE_ON,
-    RC5_MUTE_OFF,
-    SOURCE_CODES,
-    DECODE_MODE_2CH,
-    DECODE_MODE_MCH,
-    AUDIO_FORMAT,
-    SAMPLE_RATE,
+    RECONNECT_DELAYS,
+    REPLY_TIMEOUT,
 )
 
 _LOGGER = logging.getLogger(__name__)
 
 
-class LexiconProtocol:
-    """Lexicon RS232/IP protocol for connect-per-operation model.
+class LexiconError(Exception):
+    """The receiver cannot be reached or the connection was lost."""
 
-    The receiver supports exactly ONE TCP connection (newest wins).
-    Caller must manage connect()/disconnect() lifecycle to minimize
-    connection hold time and maximize app availability.
-    """
 
-    def __init__(self, host: str, port: int, timeout: float = 3.0):
-        """Initialize the protocol handler."""
-        self._host = host
-        self._port = port
-        self._timeout = timeout
-        self._reader: Optional[asyncio.StreamReader] = None
-        self._writer: Optional[asyncio.StreamWriter] = None
-        self._connected = False
+class Link(StrEnum):
+    """State of the connection, shown as the connection_status attribute."""
 
-    async def connect(self) -> bool:
-        """Connect to the Lexicon receiver.
+    CONNECTING = "Connecting"
+    CONNECTED = "OK"
+    APP_ACTIVE = "App active"
+    UNREACHABLE = "Unreachable"
 
-        In connect-per-operation model, each poll/command cycle calls
-        connect() once, does its work, then disconnect().
-        No throttling needed — caller controls timing.
-        """
-        if self._connected and self._writer and self._reader:
-            return True
 
-        try:
-            self._reader, self._writer = await asyncio.wait_for(
-                asyncio.open_connection(self._host, self._port),
-                timeout=self._timeout
-            )
-            self._connected = True
-            _LOGGER.debug("Connected to Lexicon at %s:%s", self._host, self._port)
-            return True
+class Frame(NamedTuple):
+    """One message from the receiver."""
 
-        except (asyncio.TimeoutError, OSError) as err:
-            self._connected = False
-            _LOGGER.warning("Connection failed: %s", err)
-            return False
-
-    async def disconnect(self):
-        """Disconnect from the receiver."""
-        if self._writer:
-            try:
-                self._writer.close()
-                await self._writer.wait_closed()
-                # TCP cleanup delay - empirically tested on RV-9: 50ms is sufficient
-                await asyncio.sleep(0.05)  # 50ms
-            except Exception as err:
-                _LOGGER.debug("Error closing connection: %s", err)
-        
-        self._connected = False
-        self._reader = None
-        self._writer = None
-        _LOGGER.debug("Disconnected from Lexicon")
-
-    async def _read_frame(self, timeout: Optional[float] = None) -> Optional[bytes]:
-        """Read a complete protocol frame.
-
-        Frame format: <Start> <Zone> <Cmd> <Answer> <DataLen> <Data...> <End>
-
-        Args:
-            timeout: Override timeout in seconds. None uses self._timeout.
-
-        Returns: Complete frame bytes, or None on error/timeout.
-        """
-        if not self._reader:
-            return None
-
-        t = timeout if timeout is not None else self._timeout
-
-        try:
-            # Read frame header (5 bytes): Start, Zone, Cmd, Answer, DataLen
-            header = await asyncio.wait_for(
-                self._reader.readexactly(5),
-                timeout=t
-            )
-
-            if header[0] != PROTOCOL_START:
-                _LOGGER.warning("Invalid frame start: 0x%02X", header[0])
-                return None
-
-            data_len = header[4]
-
-            # Read data + end byte
-            remaining = await asyncio.wait_for(
-                self._reader.readexactly(data_len + 1),
-                timeout=t
-            )
-            
-            # Verify end byte
-            if remaining[-1] != PROTOCOL_END:
-                _LOGGER.warning("Invalid frame end: 0x%02X", remaining[-1])
-                return None
-            
-            # Return complete frame
-            frame = header + remaining
-            _LOGGER.debug("Read complete frame: %s", frame.hex())
-            return frame
-            
-        except asyncio.TimeoutError:
-            _LOGGER.debug("Timeout reading frame")
-            return None
-        except asyncio.IncompleteReadError as err:
-            _LOGGER.debug("Incomplete frame: %s", err)
-            return None
-        except Exception as err:
-            _LOGGER.error("Error reading frame: %s", err)
-            return None
-
-    def _build_command(self, rc5_command: int) -> bytes:
-        """Build an RS232 command frame for RC5 IR simulation."""
-        return bytes([
-            PROTOCOL_START,
-            PROTOCOL_ZONE1,
-            PROTOCOL_CMD_SIMULATE_RC5,
-            PROTOCOL_DATA_LENGTH,
-            RC5_SYSTEM,
-            rc5_command,
-            PROTOCOL_END
-        ])
-
-    def _build_query_command(self, command_code: int) -> bytes:
-        """Build an RS232 command frame for status queries."""
-        return bytes([
-            PROTOCOL_START,
-            PROTOCOL_ZONE1,
-            command_code,
-            0x01,  # Data length: 1 byte
-            PROTOCOL_REQUEST,  # 0xF0 = request current value
-            PROTOCOL_END
-        ])
-
-
-    async def _send_command(self, command: bytes) -> bool:
-        """Send an RC5 command and wait for response.
-
-        After a successful RC5 response, drains any unsolicited echo
-        frames the receiver may push (e.g. volume/source status updates).
-
-        Caller must ensure connection is established before calling.
-        """
-        if not self._connected or not self._writer:
-            return False
-
-        try:
-            self._writer.write(command)
-            await self._writer.drain()
-            _LOGGER.debug("Sent command: %s", command.hex())
-
-            response = await self._read_frame()
-            if not response:
-                _LOGGER.warning("No response received")
-                self._connected = False
-                return False
-
-            if len(response) >= 6 and response[3] == PROTOCOL_ANSWER_OK:
-                _LOGGER.debug("Command successful")
-                # Drain unsolicited echo frames after RC5 commands
-                await self._drain_unsolicited()
-                return True
-            else:
-                _LOGGER.warning("Unexpected response: %s", response.hex())
-                return False
-
-        except (OSError, ConnectionError, BrokenPipeError) as err:
-            _LOGGER.error("Communication error: %s", err)
-            self._connected = False
-            await self._cleanup_connection()
-            return False
-
-    async def _send_query(self, command: bytes, timeout: Optional[float] = None) -> Optional[bytes]:
-        """Send a query command and return the response data.
-
-        Args:
-            command: The query command bytes to send.
-            timeout: Override timeout in seconds. None uses self._timeout.
-                     Use a short timeout (e.g. 1.0) for fast-fail on first query.
-
-        Returns: Response data bytes, or None on timeout/error.
-
-        Note: A timeout does NOT mark the connection as broken — the receiver
-        may simply be OFF or booting. The caller decides whether to abort.
-        """
-        if not self._connected or not self._writer:
-            return None
-
-        try:
-            self._writer.write(command)
-            await self._writer.drain()
-            _LOGGER.debug("Sent query: %s", command.hex())
-
-            response = await self._read_frame(timeout=timeout)
-            if not response:
-                # Connection still valid — receiver may be OFF/booting
-                return None
-
-            if len(response) >= 6 and response[3] == PROTOCOL_ANSWER_OK:
-                data_length = response[4]
-                if len(response) >= 5 + data_length + 1:
-                    data = response[5:5 + data_length]
-                    _LOGGER.debug("Query successful, data: %s", data.hex())
-                    return data
-                else:
-                    _LOGGER.warning("Response too short for data_length=%d", data_length)
-                    return None
-            else:
-                _LOGGER.warning("Query failed or unexpected response: %s", response.hex())
-                return None
-
-        except (OSError, ConnectionError, BrokenPipeError) as err:
-            _LOGGER.error("Communication error during query: %s", err)
-            self._connected = False
-            await self._cleanup_connection()
-            return None
-
-
-    async def _cleanup_connection(self):
-        """Clean up broken connection without holding the lock."""
-        try:
-            if self._writer:
-                self._writer.close()
-                await self._writer.wait_closed()
-        except Exception:
-            pass
-        self._reader = None
-        self._writer = None
-
-    async def _drain_unsolicited(self) -> int:
-        """Drain unsolicited status frames from the reader buffer.
-
-        After RC5 commands, the receiver pushes echo frames (e.g. volume
-        change confirmation with Cc=0x08). These must be consumed to
-        prevent stream corruption on subsequent queries.
-
-        Returns: Number of frames drained.
-        """
-        if not self._reader:
-            return 0
-
-        drained = 0
-        while True:
-            try:
-                header = await asyncio.wait_for(
-                    self._reader.readexactly(5), timeout=0.2
-                )
-                if header[0] != PROTOCOL_START:
-                    break
-                data_len = header[4]
-                await asyncio.wait_for(
-                    self._reader.readexactly(data_len + 1), timeout=0.5
-                )
-                drained += 1
-                _LOGGER.debug("Drained unsolicited frame (cmd=0x%02X)", header[2])
-            except (asyncio.TimeoutError, asyncio.IncompleteReadError, OSError):
-                break
-
-        if drained > 0:
-            _LOGGER.debug("Drained %d unsolicited frame(s)", drained)
-        return drained
-
-    # ==================== Control Commands ====================
-
-    async def power_on(self) -> bool:
-        """Turn on the receiver (using power toggle).
-
-        Sends the power toggle command and returns immediately.
-        The media player entity will verify power state through
-        scheduled polling to avoid holding the connection.
-
-        Returns:
-            True if command was sent successfully, False on error
-        """
-        command = self._build_command(RC5_POWER_TOGGLE)
-        result = await self._send_command(command)
-
-        if result:
-            _LOGGER.info("Power ON command sent, polling will verify state")
-        else:
-            _LOGGER.error("Failed to send power ON command")
-
-        return result
-
-    async def power_off(self) -> bool:
-        """Turn off the receiver (using power toggle)."""
-        command = self._build_command(RC5_POWER_TOGGLE)
-        return await self._send_command(command)
-
-    async def wait_until_ready(self, timeout: int = 10) -> bool:
-        """
-        Wait until receiver is ready to accept commands.
-        
-        Args:
-            timeout: Maximum seconds to wait
-            
-        Returns:
-            True if receiver is ready, False if timeout
-        """
-        _LOGGER.debug("Waiting for receiver to be ready (timeout: %ds)", timeout)
-        start_time = asyncio.get_event_loop().time()
-        
-        while (asyncio.get_event_loop().time() - start_time) < timeout:
-            # Try to query volume - if successful, receiver is ready
-            volume = await self.get_volume()
-            if volume is not None:
-                elapsed = asyncio.get_event_loop().time() - start_time
-                _LOGGER.info("Receiver ready after %.1f seconds", elapsed)
-                return True
-            
-            await asyncio.sleep(0.5)
-        
-        _LOGGER.warning("Receiver not ready after %d seconds", timeout)
-        return False
-
-    async def select_input(self, input_code: int) -> bool:
-        """Select an input source."""
-        command = self._build_command(input_code)
-        return await self._send_command(command)
-
-    async def volume_up(self) -> bool:
-        """Increase volume."""
-        command = self._build_command(RC5_VOLUME_UP)
-        return await self._send_command(command)
-
-    async def volume_down(self) -> bool:
-        """Decrease volume."""
-        command = self._build_command(RC5_VOLUME_DOWN)
-        return await self._send_command(command)
-
-    async def set_volume(self, volume: int) -> bool:
-        """Set absolute volume level (0-99)."""
-        if not 0 <= volume <= 99:
-            _LOGGER.error("Volume must be between 0 and 99, got %d", volume)
-            return False
-        
-        command = bytes([
-            PROTOCOL_START,
-            PROTOCOL_ZONE1,
-            PROTOCOL_CMD_VOLUME,
-            0x01,  # Data length
-            volume,  # Volume value 0x00-0x63
-            PROTOCOL_END
-        ])
-        return await self._send_command(command)
-
-    async def mute_toggle(self) -> bool:
-        """Toggle mute."""
-        command = self._build_command(RC5_MUTE_TOGGLE)
-        return await self._send_command(command)
-
-    async def mute_on(self) -> bool:
-        """Mute on."""
-        command = self._build_command(RC5_MUTE_ON)
-        return await self._send_command(command)
-
-    async def mute_off(self) -> bool:
-        """Mute off."""
-        command = self._build_command(RC5_MUTE_OFF)
-        return await self._send_command(command)
-
-    # ==================== Status Query Commands ====================
-
-    async def get_power_state(self, timeout: Optional[float] = None) -> Optional[bool]:
-        """Query power state.
-
-        Args:
-            timeout: Override timeout (seconds). Use 1.0 for fast-fail.
-
-        Returns: True = on, False = standby, None = no response.
-        """
-        command = self._build_query_command(PROTOCOL_CMD_POWER)
-        data = await self._send_query(command, timeout=timeout)
-        
-        if data and len(data) >= 1:
-            power_state = data[0]
-            is_on = (power_state == 0x01)
-            _LOGGER.debug(
-                "Power state query: raw=0x%02X (%d), interpreted as %s (0x01=ON, 0x00=STANDBY)",
-                power_state, power_state, "ON" if is_on else "STANDBY"
-            )
-            # 0x00 = standby, 0x01 = powered on
-            return is_on
-        else:
-            _LOGGER.warning("Power state query returned no data")
-            return None
-
-    async def get_volume(self) -> Optional[int]:
-        """
-        Query current volume level.
-        Returns: Volume (0-99), None = error
-        """
-        command = self._build_query_command(PROTOCOL_CMD_VOLUME)
-        data = await self._send_query(command)
-        
-        if data and len(data) >= 1:
-            volume = data[0]
-            _LOGGER.debug("Current volume: %d", volume)
-            return volume
-        return None
-
-    async def get_mute_state(self) -> Optional[bool]:
-        """
-        Query mute state.
-        Returns: True = muted, False = not muted, None = error
-        """
-        command = self._build_query_command(PROTOCOL_CMD_MUTE)
-        data = await self._send_query(command)
-        
-        if data and len(data) >= 1:
-            mute_state = data[0]
-            # 0x00 = muted, 0x01 = not muted
-            is_muted = (mute_state == 0x00)
-            _LOGGER.debug("Mute state: %s (raw: 0x%02X)", is_muted, mute_state)
-            return is_muted
-        return None
-
-    async def get_current_source(self) -> Optional[str]:
-        """
-        Query currently selected source.
-        Returns: Source name (e.g., "BD", "CD"), None = error
-        """
-        command = self._build_query_command(PROTOCOL_CMD_CURRENT_SOURCE)
-        data = await self._send_query(command)
-        
-        if data and len(data) >= 1:
-            source_code = data[0]
-            _LOGGER.debug("Received source code: 0x%02X (decimal: %d)", source_code, source_code)
-            source_name = SOURCE_CODES.get(source_code, f"UNKNOWN_0x{source_code:02X}")
-            _LOGGER.debug("Mapped to source name: %s", source_name)
-            return source_name
-        return None
-
-    async def get_direct_mode(self) -> Optional[bool]:
-        """
-        Query direct mode status.
-        Returns: True = on, False = off, None = error
-        """
-        command = self._build_query_command(PROTOCOL_CMD_DIRECT_MODE)
-        data = await self._send_query(command)
-        
-        if data and len(data) >= 1:
-            direct_mode = data[0]
-            # 0x00 = off, 0x01 = on
-            is_direct = (direct_mode == 0x01)
-            _LOGGER.debug("Direct mode: %s (raw: 0x%02X)", is_direct, direct_mode)
-            return is_direct
-        return None
-
-    async def get_decode_2ch(self) -> Optional[str]:
-        """Query 2-channel decode mode.
-
-        Returns: Decode mode name (e.g. "Stereo", "Dolby Surround"), or None.
-        """
-        command = self._build_query_command(PROTOCOL_CMD_DECODE_2CH)
-        data = await self._send_query(command)
-
-        if data and len(data) >= 1:
-            mode_code = data[0]
-            mode_name = DECODE_MODE_2CH.get(mode_code)
-            if mode_name:
-                _LOGGER.debug("Decode mode (2ch): %s (code: 0x%02X)", mode_name, mode_code)
-                return mode_name
-        return None
-
-    async def get_decode_mch(self) -> Optional[str]:
-        """Query multi-channel decode mode.
-
-        Returns: Decode mode name (e.g. "Multi-Channel", "DTS Neural:X"), or None.
-        """
-        command = self._build_query_command(PROTOCOL_CMD_DECODE_MCH)
-        data = await self._send_query(command)
-
-        if data and len(data) >= 1:
-            mode_code = data[0]
-            mode_name = DECODE_MODE_MCH.get(mode_code, f"UNKNOWN_0x{mode_code:02X}")
-            _LOGGER.debug("Decode mode (MCH): %s (code: 0x%02X)", mode_name, mode_code)
-            return mode_name
-        return None
-
-    async def get_audio_format(self) -> Optional[str]:
-        """
-        Query incoming audio format.
-        Returns: Format name (e.g., "Dolby Atmos", "DTS:X"), None = error
-        """
-        command = self._build_query_command(PROTOCOL_CMD_AUDIO_FORMAT)
-        data = await self._send_query(command)
-        
-        if data and len(data) >= 2:
-            format_code = data[0]
-            format_name = AUDIO_FORMAT.get(format_code, f"UNKNOWN_0x{format_code:02X}")
-            _LOGGER.debug("Audio format: %s (code: 0x%02X)", format_name, format_code)
-            return format_name
-        return None
-
-    async def get_sample_rate(self) -> Optional[str]:
-        """
-        Query incoming audio sample rate.
-        Returns: Sample rate (e.g., "48 kHz", "96 kHz"), None = error
-        """
-        command = self._build_query_command(PROTOCOL_CMD_SAMPLE_RATE)
-        data = await self._send_query(command)
-        
-        if data and len(data) >= 1:
-            rate_code = data[0]
-            rate_name = SAMPLE_RATE.get(rate_code, f"UNKNOWN_0x{rate_code:02X}")
-            _LOGGER.debug("Sample rate: %s (code: 0x%02X)", rate_name, rate_code)
-            return rate_name
-        return None
+    zone: int
+    command: int
+    answer: int
+    data: bytes
 
     @property
-    def is_connected(self) -> bool:
-        """Return connection status."""
-        return self._connected
+    def ok(self) -> bool:
+        """Return True if this is not an error answer."""
+        return self.answer == PROTOCOL_ANSWER_OK
+
+
+class FrameParser:
+    """Split the byte stream into frames.
+
+    Frame format: <Start> <Zone> <Cmd> <Answer> <DataLen> <Data...> <End>
+    """
+
+    def __init__(self) -> None:
+        """Initialize the parser."""
+        self._buffer = bytearray()
+
+    def feed(self, chunk: bytes) -> list[Frame]:
+        """Add received bytes and return all frames that are now complete."""
+        buffer = self._buffer
+        buffer += chunk
+        frames = []
+        while True:
+            start = buffer.find(PROTOCOL_START)
+            if start != 0:
+                # Skip bytes that do not belong to a frame
+                del buffer[: start if start > 0 else len(buffer)]
+            if len(buffer) < 5 or len(buffer) < (size := 6 + buffer[4]):
+                return frames
+            if buffer[size - 1] != PROTOCOL_END:
+                _LOGGER.debug("Invalid frame: %s", buffer[:size].hex())
+                del buffer[0]
+                continue
+            frames.append(
+                Frame(buffer[1], buffer[2], buffer[3], bytes(buffer[5 : size - 1]))
+            )
+            del buffer[:size]
+
+
+async def async_test_connection(host: str, port: int) -> bool:
+    """Return True if a connection can be opened (used by the config flow)."""
+    try:
+        async with asyncio.timeout(CONNECT_TIMEOUT):
+            _, writer = await asyncio.open_connection(host, port)
+    except OSError as err:  # includes TimeoutError
+        _LOGGER.warning("Connection test failed: %s", err or "timeout")
+        return False
+    writer.close()
+    return True
+
+
+class LexiconClient:
+    """Keeps the connection to the receiver and exchanges frames."""
+
+    def __init__(
+        self,
+        host: str,
+        port: int,
+        on_frame: Callable[[Frame], None],
+        on_link: Callable[[Link], None],
+    ) -> None:
+        """Initialize the client."""
+        self.host = host
+        self.port = port
+        self.link = Link.CONNECTING
+        self._on_frame = on_frame
+        self._on_link = on_link
+        self._writer: asyncio.StreamWriter | None = None
+        self._connected = asyncio.Event()
+        self._wake = asyncio.Event()  # ends a pause early
+        self._reconnect = False  # we closed the connection ourselves
+        self._io_lock = asyncio.Lock()  # one request at a time
+        self._waiter: tuple[frozenset[int], asyncio.Future[Frame]] | None = None
+        self._last_received = 0.0
+
+    # ==================== Connection ====================
+
+    def run(self) -> Coroutine[Any, Any, None]:
+        """Return the endless task that keeps the connection."""
+        return self._run()
+
+    async def _run(self) -> None:
+        failures = 0
+        while True:
+            try:
+                async with asyncio.timeout(CONNECT_TIMEOUT):
+                    reader, writer = await asyncio.open_connection(self.host, self.port)
+            except OSError as err:  # includes TimeoutError
+                link = Link.UNREACHABLE
+                delay = RECONNECT_DELAYS[min(failures, len(RECONNECT_DELAYS) - 1)]
+                failures += 1
+                _LOGGER.debug(
+                    "Connection attempt %d failed (%s), next in %ds",
+                    failures,
+                    err or "timeout",
+                    delay,
+                )
+            else:
+                failures = 0
+                link, delay = await self._listen(reader, writer)
+
+            # No await between here and the wait, so no wake-up gets lost
+            self._wake.clear()
+            self._set_link(link)
+            if delay:
+                try:
+                    async with asyncio.timeout(delay):
+                        await self._wake.wait()
+                except TimeoutError:
+                    pass
+
+    async def _listen(
+        self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter
+    ) -> tuple[Link, float]:
+        """Read until the connection ends. Return the new link state and pause."""
+        parser = FrameParser()
+        self._writer = writer
+        self._reconnect = False
+        self._last_received = time.monotonic()
+        self._connected.set()
+        self._set_link(Link.CONNECTED)
+        error: OSError | None = None
+        try:
+            while chunk := await reader.read(1024):
+                self._last_received = time.monotonic()
+                for frame in parser.feed(chunk):
+                    self._handle(frame)
+        except OSError as err:
+            error = err
+        finally:
+            self._connected.clear()
+            self._writer = None
+            writer.close()
+            if self._waiter and not self._waiter[1].done():
+                self._waiter[1].set_exception(LexiconError("connection lost"))
+
+        if self._reconnect:
+            _LOGGER.debug("No answer on the old connection, reconnecting")
+            # The receiver needs a moment before it accepts a new connection
+            return Link.CONNECTING, 0.05
+        if error is None or isinstance(error, ConnectionResetError):
+            _LOGGER.debug("Connection taken over by the app, pausing %ds", APP_PAUSE)
+            return Link.APP_ACTIVE, APP_PAUSE
+        _LOGGER.debug("Connection lost: %s", error)
+        return Link.CONNECTING, RECONNECT_DELAYS[0]
+
+    def _set_link(self, link: Link) -> None:
+        self.link = link
+        self._on_link(link)
+
+    def _handle(self, frame: Frame) -> None:
+        _LOGGER.debug("Received %s", frame)
+        if frame.zone != PROTOCOL_ZONE1:
+            return
+        if frame.ok:
+            self._on_frame(frame)
+        if self._waiter:
+            accept, future = self._waiter
+            if frame.command in accept and not future.done():
+                future.set_result(frame)
+
+    def reconnect(self) -> None:
+        """Drop a connection that no longer answers and open a new one."""
+        if self._writer:
+            self._reconnect = True
+            self._connected.clear()
+            # abort() also ends a read on a dead connection at once
+            self._writer.transport.abort()
+
+    async def ensure_connected(self) -> None:
+        """Get a working connection for a command, even while the app is active."""
+        if self._connected.is_set():
+            if time.monotonic() - self._last_received < IDLE_VERIFY:
+                return
+            # Quiet for a while: make sure the connection is still alive
+            try:
+                if await self.query_power() is not None:
+                    return
+            except LexiconError:
+                pass
+            self.reconnect()
+        self._wake.set()
+        try:
+            async with asyncio.timeout(CONNECT_TIMEOUT + 2):
+                await self._connected.wait()
+        except TimeoutError:
+            raise LexiconError("receiver not reachable") from None
+
+    # ==================== Requests ====================
+
+    async def query(self, command: int, timeout: float = REPLY_TIMEOUT) -> Frame | None:
+        """Ask for a value. Return None if there is no usable answer."""
+        frame = await self._request(
+            command, bytes([PROTOCOL_REQUEST]), frozenset({command}), timeout
+        )
+        return frame if frame and frame.ok else None
+
+    async def query_power(self) -> bool | None:
+        """Return True if on, False in standby, None if the receiver is silent.
+
+        After changing the source the receiver sends some 15 reports within
+        3 seconds and an answer may have to wait for them. As long as anything
+        arrives, a missing answer therefore does not mean "off".
+        """
+        for _ in range(POWER_ATTEMPTS):
+            started = time.monotonic()
+            if frame := await self.query(PROTOCOL_CMD_POWER, POWER_TIMEOUT):
+                return frame.data[:1] == b"\x01"
+            if self._last_received < started:
+                return None
+        return None
+
+    async def set_value(self, command: int, value: int) -> bool:
+        """Set a value directly. Return True if the receiver confirmed it."""
+        frame = await self._request(command, bytes([value]), frozenset({command}))
+        return bool(frame and frame.ok)
+
+    async def send_rc5(self, code: int, *related: int) -> bool:
+        """Simulate a key of the remote. Return True if it was confirmed.
+
+        The receiver answers with an echo of the key or, before that, with the
+        value the key changes (related).
+        """
+        frame = await self._request(
+            PROTOCOL_CMD_SIMULATE_RC5,
+            bytes([RC5_SYSTEM, code]),
+            frozenset({PROTOCOL_CMD_SIMULATE_RC5, *related}),
+        )
+        return bool(frame and frame.ok)
+
+    async def _request(
+        self,
+        command: int,
+        data: bytes,
+        accept: frozenset[int],
+        timeout: float = REPLY_TIMEOUT,
+    ) -> Frame | None:
+        """Send one frame and wait for its answer. Return None on timeout."""
+        async with self._io_lock:
+            if not self._writer or not self._connected.is_set():
+                raise LexiconError("not connected")
+            future = asyncio.get_running_loop().create_future()
+            self._waiter = (accept, future)
+            try:
+                self._writer.write(
+                    bytes([PROTOCOL_START, PROTOCOL_ZONE1, command, len(data)])
+                    + data
+                    + bytes([PROTOCOL_END])
+                )
+                async with asyncio.timeout(timeout):
+                    return await future
+            except TimeoutError:
+                _LOGGER.debug("No answer to command 0x%02X", command)
+                return None
+            finally:
+                self._waiter = None

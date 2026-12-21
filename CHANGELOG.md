@@ -7,6 +7,48 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [2.1.0] - Unreleased - Listen Instead of Poll
+
+### Background
+
+Every poll opened a new connection and thereby evicted the Lexicon app ("Socket closed by
+remote peer" after 30 seconds at the latest). A listening test on the RV-9 (2026-12-21) showed:
+
+- The receiver reports volume, source, mute and power changes on its own, no matter whether
+  they come from the remote or from the device.
+- When the app opens, it always takes over the connection. The integration sees a clean
+  connection close (EOF) and can tell that the app is in use.
+- After power ON the volume is not reported and has to be queried.
+
+### Changed
+
+- **One open connection that listens** replaces polling every 30/60 seconds. Changes arrive in
+  Home Assistant immediately.
+- **App has the connection:** after being evicted, the integration stays away for 5 minutes,
+  then reconnects and reads the full status. The last known state is kept in the meantime.
+- **Commands from Home Assistant** still have priority and reconnect immediately.
+- **Status check every 10 minutes** on the open connection; it never interrupts the app.
+- **Receiver unreachable:** retries after 5, 10, 30 and then every 60 seconds.
+- `connection_status` is now `OK`, `App active`, `Connecting` or `Unreachable`.
+- `last_update` is the time of the last full status check.
+- Selecting the source that is already active no longer switches again.
+
+### Fixed
+
+- **`turn_on` / `turn_off` could do the opposite.** Both sent the power toggle without checking
+  the state. The state is now queried first and the toggle is never repeated.
+- `volume_int` was off by one for some values (e.g. 48 instead of 49).
+
+### Removed
+
+- Attribute `seconds_since_update`
+
+### Added
+
+- Tests with a simulated receiver (`tests/`, see `requirements_test.txt`)
+
+---
+
 ## [2.0.3] - 2026-01-27 - Editable Connection Settings
 
 ### Added

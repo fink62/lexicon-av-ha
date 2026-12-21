@@ -10,7 +10,21 @@ CONF_INPUT_MAPPINGS = "input_mappings"
 # Defaults
 DEFAULT_PORT = 50000
 DEFAULT_NAME = "Lexicon AV Receiver"
-DEFAULT_TIMEOUT = 3
+
+# Connection (all values in seconds)
+CONNECT_TIMEOUT = 3
+REPLY_TIMEOUT = 3
+POWER_TIMEOUT = 1.5          # longer than the gaps while reports are coming in
+POWER_ATTEMPTS = 5
+APP_PAUSE = 300              # stay away after the Lexicon app took over
+RECONNECT_DELAYS = (5, 10, 30, 60)  # receiver unreachable
+IDLE_VERIFY = 30             # test the connection before a command if quiet
+CHECK_INTERVAL = 600         # full status check on the open connection
+
+# Boot sequence after power ON (all values in seconds)
+BOOT_TIME = 10               # relay clicks at ~6s, then stabilization
+BOOT_LIMIT = 25              # give up if the receiver is still not on
+BOOT_RETRY = 2
 
 # RC5 System Code
 RC5_SYSTEM = 0x10
@@ -62,13 +76,10 @@ PROTOCOL_CMD_DECODE_MCH = 0x11     # Request decode mode for multi-channel
 PROTOCOL_CMD_CURRENT_SOURCE = 0x1D # Request current source
 PROTOCOL_CMD_AUDIO_FORMAT = 0x43   # Request incoming audio format
 PROTOCOL_CMD_SAMPLE_RATE = 0x44    # Request incoming audio sample rate
-PROTOCOL_CMD_HEARTBEAT = 0x25       # Heartbeat/connection check    # Request incoming audio sample rate
+PROTOCOL_CMD_HEARTBEAT = 0x25       # Heartbeat/connection check
 
 # Request Data Byte
 PROTOCOL_REQUEST = 0xF0
-
-# Polling
-DEFAULT_SCAN_INTERVAL = 30  # seconds
 
 # Source Code Mapping (Response codes from Command 0x1D - PDF page 9)
 # These are DIFFERENT from RC5 command codes!

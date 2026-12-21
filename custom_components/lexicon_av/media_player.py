@@ -1,7 +1,9 @@
 """Lexicon AV Receiver Media Player entity."""
 import asyncio
-import logging
+from collections.abc import Callable
 from datetime import datetime, timedelta
+import logging
+import time
 
 from homeassistant.components.media_player import (
     MediaPlayerEntity,
@@ -10,24 +12,55 @@ from homeassistant.components.media_player import (
 )
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import CONF_HOST
-from homeassistant.core import HomeAssistant, callback
+from homeassistant.core import HomeAssistant
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
-from homeassistant.helpers.event import async_call_later
+from homeassistant.helpers.event import async_track_time_interval
 
+from . import const
 from .const import (
-    DOMAIN,
-    CONF_PORT,
+    AUDIO_FORMAT,
+    BOOT_LIMIT,
+    BOOT_RETRY,
+    BOOT_TIME,
+    CHECK_INTERVAL,
     CONF_INPUT_MAPPINGS,
-    DEFAULT_PORT,
+    CONF_PORT,
+    DECODE_MODE_2CH,
+    DECODE_MODE_MCH,
     DEFAULT_NAME,
+    DEFAULT_PORT,
+    DOMAIN,
     LEXICON_INPUTS,
+    PROTOCOL_CMD_AUDIO_FORMAT,
+    PROTOCOL_CMD_CURRENT_SOURCE,
+    PROTOCOL_CMD_DECODE_2CH,
+    PROTOCOL_CMD_DECODE_MCH,
+    PROTOCOL_CMD_DIRECT_MODE,
+    PROTOCOL_CMD_MUTE,
+    PROTOCOL_CMD_POWER,
+    PROTOCOL_CMD_SAMPLE_RATE,
+    PROTOCOL_CMD_VOLUME,
+    RC5_MUTE_OFF,
+    RC5_MUTE_ON,
+    RC5_POWER_TOGGLE,
+    RC5_VOLUME_DOWN,
+    RC5_VOLUME_UP,
+    SAMPLE_RATE,
+    SOURCE_CODES,
 )
-from .lexicon_protocol import LexiconProtocol
+from .lexicon_protocol import Frame, LexiconClient, LexiconError, Link
 
-# Polling intervals (state-aware v2.0.0)
-SCAN_INTERVAL_ON = 30       # 30s when receiver is ON (full query set)
-SCAN_INTERVAL_OFF = 60      # 60s when receiver is OFF (power query only)
-SCAN_INTERVAL_STARTUP = 5   # 5s delay before first poll
+# Everything except power; only asked for while the receiver is on
+STATUS_COMMANDS = (
+    PROTOCOL_CMD_VOLUME,
+    PROTOCOL_CMD_MUTE,
+    PROTOCOL_CMD_CURRENT_SOURCE,
+    PROTOCOL_CMD_AUDIO_FORMAT,
+    PROTOCOL_CMD_DECODE_2CH,
+    PROTOCOL_CMD_DECODE_MCH,
+    PROTOCOL_CMD_SAMPLE_RATE,
+    PROTOCOL_CMD_DIRECT_MODE,
+)
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -38,15 +71,16 @@ async def async_setup_entry(
     async_add_entities: AddEntitiesCallback,
 ) -> None:
     """Set up the Lexicon media player."""
-    host = config_entry.data[CONF_HOST]
-    port = config_entry.data.get(CONF_PORT, DEFAULT_PORT)
-    input_mappings = config_entry.data.get(CONF_INPUT_MAPPINGS, {})
-
-    # Create protocol instance
-    protocol = LexiconProtocol(host, port)
-
-    # Create media player entity
-    async_add_entities([LexiconMediaPlayer(protocol, input_mappings)], True)
+    async_add_entities(
+        [
+            LexiconMediaPlayer(
+                config_entry,
+                config_entry.data[CONF_HOST],
+                config_entry.data.get(CONF_PORT, DEFAULT_PORT),
+                config_entry.data.get(CONF_INPUT_MAPPINGS, {}),
+            )
+        ]
+    )
 
 
 class LexiconMediaPlayer(MediaPlayerEntity):
@@ -54,13 +88,15 @@ class LexiconMediaPlayer(MediaPlayerEntity):
 
     _attr_has_entity_name = True
     _attr_name = None
-    _attr_should_poll = False  # We use custom polling
+    _attr_should_poll = False  # The receiver reports changes on its own
 
-    def __init__(self, protocol: LexiconProtocol, input_mappings: dict) -> None:
+    def __init__(
+        self, entry: ConfigEntry, host: str, port: int, input_mappings: dict
+    ) -> None:
         """Initialize the media player."""
-        self._protocol = protocol
-        self._input_mappings = input_mappings
-        
+        self._entry = entry
+        self._client = LexiconClient(host, port, self._on_frame, self._on_link)
+
         # Build reverse mapping: custom_name -> physical_input
         # input_mappings from config has: physical_input -> custom_name
         # We need: custom_name -> physical_input for lookups
@@ -90,274 +126,225 @@ class LexiconMediaPlayer(MediaPlayerEntity):
             # No mappings - show only physical names
             self._source_list = list(LEXICON_INPUTS.keys())
         
-        self._current_source = None
-        self._state = MediaPlayerState.OFF  # Will be updated by first poll
+        # Receiver state
+        self._state = MediaPlayerState.OFF  # Until the first answer
+        self._volume: int | None = None  # 0-99
         self._is_volume_muted = False
-        self._volume_level = None  # Will be set by first poll
-        self._cancel_polling = None
-        self._poll_count = 0  # Track number of polls for startup optimization
-        
-        # Audio status attributes
-        self._audio_format = None
-        self._decode_mode = None
-        self._sample_rate = None
-        self._direct_mode = None
-        
-        # Power transition lock
-        self._power_transition_until = None  # Timestamp until which to ignore power queries
-        self._ready = False  # Indicates if receiver is fully operational
-        self._last_successful_poll = None  # Track last successful query timestamp
+        self._source: str | None = None  # Physical input name
+        self._audio_format: str | None = None
+        self._decode_2ch: str | None = None
+        self._decode_mch: str | None = None
+        self._sample_rate: str | None = None
+        self._direct_mode: bool | None = None
 
-        # Connection lock — prevents race conditions between polling and commands
-        self._connection_lock = asyncio.Lock()
-        self._last_operation = None  # Timestamp of last disconnect
+        self._ready = False  # Receiver is fully operational
+        self._synced = False  # Full status was read on this connection
+        self._last_check: datetime | None = None
+        self._failed_connects = 0
+
+        self._command_lock = asyncio.Lock()  # One command at a time
+        self._boot_task: asyncio.Task | None = None
+        self._boot_commanded = False
+        self._sync_task: asyncio.Task | None = None
 
         # Set unique ID
-        self._attr_unique_id = f"lexicon_av_{protocol._host}"
+        self._attr_unique_id = f"lexicon_av_{host}"
         self._attr_device_info = {
-            "identifiers": {(DOMAIN, protocol._host)},
+            "identifiers": {(DOMAIN, host)},
             "name": DEFAULT_NAME,
             "manufacturer": "Lexicon",
             "model": "AV Receiver",
         }
 
+    # ==================== Lifecycle ====================
+
     async def async_added_to_hass(self) -> None:
-        """Run when entity is added to hass - start polling."""
+        """Start listening when the entity is added."""
         await super().async_added_to_hass()
-
-        # Schedule first poll after startup delay
-        _LOGGER.info("Starting state-aware polling (ON=%ds, OFF=%ds)",
-                     SCAN_INTERVAL_ON, SCAN_INTERVAL_OFF)
-        self._schedule_next_poll(SCAN_INTERVAL_STARTUP)
-
-    async def _execute_with_connection(self, operation_func, operation_name: str):
-        """Execute an operation within a connect/disconnect lifecycle.
-
-        Ensures:
-        - Only one operation at a time (lock prevents race with polling)
-        - Clean connect/disconnect lifecycle per operation
-        - Minimal connection hold time for app availability
-
-        Args:
-            operation_func: Async function to execute while connected.
-            operation_name: Name for logging (e.g. "turn_on", "volume_up").
-
-        Returns:
-            Result from operation_func, or None on error.
-        """
-        async with self._connection_lock:
-            try:
-                if not await self._protocol.connect():
-                    _LOGGER.error("Could not connect for %s", operation_name)
-                    return None
-
-                try:
-                    _LOGGER.debug("Executing: %s", operation_name)
-                    result = await operation_func()
-                    return result
-                finally:
-                    await self._protocol.disconnect()
-                    self._last_operation = datetime.now()
-
-            except Exception as e:
-                _LOGGER.error("Error in %s: %s", operation_name, e, exc_info=True)
-                return None
+        listener = self._start_task(self._client.run(), "listen")
+        self.async_on_remove(listener.cancel)
+        self.async_on_remove(
+            async_track_time_interval(
+                self.hass, self._async_check, timedelta(seconds=CHECK_INTERVAL)
+            )
+        )
 
     async def async_will_remove_from_hass(self) -> None:
-        """Run when entity will be removed from hass."""
-        await super().async_will_remove_from_hass()
-        
-        # Stop polling
-        if self._cancel_polling:
-            self._cancel_polling()
-            self._cancel_polling = None
-            _LOGGER.info("Status polling stopped")
-        
-        await self._protocol.disconnect()
-        _LOGGER.info("Entity removed, connection closed")
+        """Stop the helper tasks; the listener ends through async_on_remove."""
+        self._cancel_boot()
+        if self._sync_task:
+            self._sync_task.cancel()
 
-    def _schedule_next_poll(self, delay: int) -> None:
-        """Schedule the next poll after delay seconds.
-
-        Uses async_call_later for dynamic intervals based on receiver state:
-        - ON:  30s (need timely status updates)
-        - OFF: 60s (power check only, minimize overhead)
-        """
-        if self._cancel_polling:
-            self._cancel_polling()
-        self._cancel_polling = async_call_later(
-            self.hass, delay, self._trigger_poll
+    def _start_task(self, coro, name: str) -> asyncio.Task:
+        return self._entry.async_create_background_task(
+            self.hass, coro, f"{DOMAIN} {name}"
         )
-        _LOGGER.debug("Next poll in %ds", delay)
 
-    @callback
-    def _trigger_poll(self, _=None):
-        """Timer callback — triggers async poll."""
-        self.hass.async_create_task(self._async_polling_update())
+    # ==================== Messages from the receiver ====================
 
-    async def _async_polling_update(self, now=None) -> None:
-        """Periodic status update with state-aware rescheduling."""
-        self._poll_count += 1
-        _LOGGER.debug("Poll #%d triggered", self._poll_count)
+    def _on_link(self, link: Link) -> None:
+        """Handle a change of the connection."""
+        if link is Link.CONNECTED:
+            self._failed_connects = 0
+            self._synced = False
+            if self._sync_task:
+                self._sync_task.cancel()
+            self._sync_task = self._start_task(self._async_sync(), "sync")
+        elif link is Link.UNREACHABLE:
+            self._failed_connects += 1
+            if self._failed_connects == 2:
+                _LOGGER.warning("Receiver %s is not reachable", self._client.host)
+                self._set_off()
+        # While the app is active, the last known state is kept
+        self.async_write_ha_state()
 
-        await self._async_update_status()
+    def _on_frame(self, frame: Frame) -> None:
+        """Take over a value, no matter if it was asked for or reported."""
+        if not frame.data:
+            return
+        value = frame.data[0]
+        match frame.command:
+            case const.PROTOCOL_CMD_POWER:
+                self._on_power(value == 0x01)
+            case const.PROTOCOL_CMD_VOLUME:
+                self._volume = value
+            case const.PROTOCOL_CMD_MUTE:
+                self._is_volume_muted = value == 0x00  # 0x00 = muted
+            case const.PROTOCOL_CMD_CURRENT_SOURCE:
+                self._source = SOURCE_CODES.get(value, f"UNKNOWN_0x{value:02X}")
+            case const.PROTOCOL_CMD_AUDIO_FORMAT:
+                self._audio_format = AUDIO_FORMAT.get(value, f"UNKNOWN_0x{value:02X}")
+            case const.PROTOCOL_CMD_DECODE_2CH:
+                self._decode_2ch = DECODE_MODE_2CH.get(value)
+            case const.PROTOCOL_CMD_DECODE_MCH:
+                self._decode_mch = DECODE_MODE_MCH.get(value, f"UNKNOWN_0x{value:02X}")
+            case const.PROTOCOL_CMD_SAMPLE_RATE:
+                self._sample_rate = SAMPLE_RATE.get(value, f"UNKNOWN_0x{value:02X}")
+            case const.PROTOCOL_CMD_DIRECT_MODE:
+                self._direct_mode = value == 0x01
+            case _:
+                return  # Display, tone controls, echoes etc. are not used
+        # Home Assistant drops this if nothing has changed
+        self.async_write_ha_state()
 
-        # Schedule next poll based on current state
-        interval = SCAN_INTERVAL_ON if self._state == MediaPlayerState.ON else SCAN_INTERVAL_OFF
-        self._schedule_next_poll(interval)
-
-    async def _async_update_status(self) -> None:
-        """Query receiver status with fast-fail and state-aware queries.
-
-        v2.0.0 strategy:
-        1. Connect (evicts app — hold time must be minimal)
-        2. Power query with fast-fail (1s timeout)
-           - None → receiver unreachable, abort immediately (~1.05s hold)
-           - False → standby, done (~0.19s hold)
-           - True → query full status (~1.35s hold)
-        3. Disconnect (app can reconnect)
-
-        Connection hold time budget:
-        - ON:  ~1.35s / 30s = 95.5% app availability
-        - OFF: ~1.05s / 60s = 98.2% app availability
-        """
-        async with self._connection_lock:
-            # Connect for this poll cycle
-            if not await self._protocol.connect():
-                _LOGGER.warning("Could not connect for poll #%d", self._poll_count)
-                self._ready = False
-                self._state = MediaPlayerState.OFF
-                self.async_write_ha_state()
-                return
-
-            try:
-                # --- FAST-FAIL: Power query first ---
-                power_state = None
-                if self._power_transition_until and datetime.now() < self._power_transition_until:
-                    # Boot transition: use optimistic state
-                    power_state = (self._state == MediaPlayerState.ON)
-                    remaining = (self._power_transition_until - datetime.now()).total_seconds()
-                    _LOGGER.debug("Boot transition (%.1fs remaining), optimistic ON", remaining)
-                else:
-                    power_state = await self._protocol.get_power_state(timeout=1.0)
-
-                if power_state is None:
-                    # Receiver not responding — fast-fail, abort entire cycle
-                    _LOGGER.debug("Power query timeout — receiver OFF/unreachable")
-                    self._state = MediaPlayerState.OFF
-                    self._ready = False
-                    self.async_write_ha_state()
-                    return
-
-                if not power_state:
-                    # Receiver in standby — no further queries needed
-                    self._state = MediaPlayerState.OFF
-                    self._ready = False
-                    self._power_transition_until = None
-                    self._audio_format = None
-                    self._decode_mode = None
-                    self._sample_rate = None
-                    self._direct_mode = None
-                    self.async_write_ha_state()
-                    return
-
-                # --- Receiver is ON: full query set ---
-
-                # Detect OFF → ON transition
-                if self._state == MediaPlayerState.OFF:
-                    _LOGGER.info("State changed: OFF -> ON (boot stabilization 10s)")
-                    self._power_transition_until = datetime.now() + timedelta(seconds=10)
-                    self._ready = False
+    def _on_power(self, is_on: bool) -> None:
+        if not is_on:
+            # After our own power ON the receiver may still say standby
+            if not self._boot_commanded:
+                self._set_off()
+        elif self._state != MediaPlayerState.ON:
+            if self._synced:
+                _LOGGER.debug("Receiver was turned on")
+                self._start_boot(commanded=False)
+            else:
+                # First status on a new connection: it has been on for a while
                 self._state = MediaPlayerState.ON
 
-                # Core status queries (cached on failure)
-                volume = await self._protocol.get_volume()
-                if volume is not None:
-                    self._volume_level = round(volume / 99.0, 2)
+    def _set_off(self) -> None:
+        self._cancel_boot()
+        self._state = MediaPlayerState.OFF
+        self._ready = False
+        self._volume = None
+        self._source = None
+        self._audio_format = None
+        self._decode_2ch = None
+        self._decode_mch = None
+        self._sample_rate = None
+        self._direct_mode = None
 
-                mute = await self._protocol.get_mute_state()
-                if mute is not None:
-                    self._is_volume_muted = mute
+    # ==================== Status and boot sequence ====================
 
-                source = await self._protocol.get_current_source()
-                if source is not None:
-                    if source in self._physical_to_name:
-                        custom_name = self._physical_to_name[source]
-                        self._current_source = f"{custom_name} ({source})"
-                    else:
-                        self._current_source = source
+    async def _async_refresh(self) -> bool:
+        """Ask for the full status. Return False if the receiver is silent.
 
-                # Audio status queries
-                audio_format = await self._protocol.get_audio_format()
-                if audio_format:
-                    self._audio_format = audio_format
-
-                # Decode mode: query 2ch and MCH separately (1 query each)
-                decode_2ch = await self._protocol.get_decode_2ch()
-                decode_mch = await self._protocol.get_decode_mch()
-                if decode_2ch:
-                    self._decode_mode = decode_2ch
-                elif decode_mch:
-                    self._decode_mode = decode_mch
-
-                sample_rate = await self._protocol.get_sample_rate()
-                if sample_rate:
-                    self._sample_rate = sample_rate
-
-                direct_mode = await self._protocol.get_direct_mode()
-                if direct_mode is not None:
-                    self._direct_mode = direct_mode
-
-                # Ready status check
-                if self._verify_receiver_stable():
-                    if not self._ready:
-                        _LOGGER.info("Receiver READY and STABLE")
-                    self._ready = True
-                    self._power_transition_until = None
-                else:
-                    self._ready = False
-
-                self._last_successful_poll = datetime.now()
-                self.async_write_ha_state()
-
-            except Exception as err:
-                _LOGGER.error("Status update error: %s", err, exc_info=True)
-                self._ready = False
-            finally:
-                await self._protocol.disconnect()
-                self._last_operation = datetime.now()
-
-    def _verify_receiver_stable(self) -> bool:
-        """Verify receiver is in stable operational state.
-
-        Checks multiple parameters to ensure receiver is ready
-        for input switching and other commands.
-
-        Returns:
-            True if receiver is stable and ready, False otherwise
+        The values themselves arrive through _on_frame.
         """
-        if self._state != MediaPlayerState.ON:
+        is_on = await self._client.query_power()
+        if is_on is None:
             return False
-
-        if self._power_transition_until and datetime.now() < self._power_transition_until:
-            # Still in boot sequence
-            return False
-
-        # Check relay click timing (should be at least 9s after boot start)
-        # This ensures: 6s for relay click + 3s stabilization buffer
-        if self._power_transition_until:
-            boot_start = self._power_transition_until - timedelta(seconds=10)
-            time_since_boot = (datetime.now() - boot_start).total_seconds()
-            if time_since_boot < 9:  # 6s relay + 3s stabilization
-                _LOGGER.debug("Receiver not stable: only %.1fs since boot (need 9s minimum)", time_since_boot)
-                return False
-
-        # Verify we can query receiver successfully (have current data)
-        if not self._current_source or self._volume_level is None:
-            _LOGGER.debug("Receiver not stable: missing source or volume data")
-            return False
-
+        if is_on:
+            for command in STATUS_COMMANDS:
+                await self._client.query(command)
+        self._last_check = datetime.now()
+        if self._boot_task is None:
+            self._update_ready()
+        self.async_write_ha_state()
         return True
+
+    def _update_ready(self) -> None:
+        self._ready = (
+            self._state == MediaPlayerState.ON
+            and self._volume is not None
+            and self._source is not None
+        )
+
+    async def _async_sync(self) -> None:
+        """Read the status after connecting."""
+        try:
+            if not await self._async_refresh() and not self._boot_commanded:
+                _LOGGER.debug("Connected, but no answer: receiver is off")
+                self._set_off()
+                self.async_write_ha_state()
+        except LexiconError:
+            return
+        self._synced = True
+
+    async def _async_check(self, _now: datetime) -> None:
+        """Compare the status now and then, in case a report was missed.
+
+        Uses the open connection only, so it never interrupts the app.
+        """
+        if self._client.link is not Link.CONNECTED or self._boot_task:
+            return
+        try:
+            if not await self._async_refresh():
+                self._client.reconnect()
+        except LexiconError:
+            pass
+
+    def _start_boot(self, commanded: bool) -> None:
+        self._cancel_boot()
+        self._state = MediaPlayerState.ON
+        self._ready = False
+        self._boot_commanded = commanded
+        self._boot_task = self._start_task(self._async_boot(), "boot")
+
+    def _cancel_boot(self) -> None:
+        if self._boot_task and self._boot_task is not asyncio.current_task():
+            self._boot_task.cancel()
+        self._boot_task = None
+        self._boot_commanded = False
+
+    async def _async_boot(self) -> None:
+        """Wait until the receiver is usable, then set the ready flag."""
+        deadline = time.monotonic() + BOOT_LIMIT
+        await asyncio.sleep(BOOT_TIME)
+        while True:
+            is_on = None
+            try:
+                if self._boot_commanded:
+                    await self._client.ensure_connected()
+                is_on = await self._client.query_power()
+                if is_on:
+                    await self._async_refresh()
+                    self._update_ready()
+            except LexiconError:
+                if not self._boot_commanded:
+                    break  # The app took over; the next sync sets ready
+            if self._ready:
+                _LOGGER.debug("Receiver is ready")
+                break
+            if time.monotonic() >= deadline:
+                if not is_on:
+                    _LOGGER.error("Receiver did not turn on")
+                    self._set_off()
+                break
+            await asyncio.sleep(BOOT_RETRY)
+        self._boot_task = None
+        self._boot_commanded = False
+        self.async_write_ha_state()
+
+    # ==================== Properties ====================
 
     @property
     def supported_features(self) -> MediaPlayerEntityFeature:
@@ -379,12 +366,14 @@ class LexiconMediaPlayer(MediaPlayerEntity):
     @property
     def volume_level(self) -> float | None:
         """Volume level of the media player (0..1)."""
-        return self._volume_level
+        return None if self._volume is None else round(self._volume / 99, 2)
 
     @property
     def source(self) -> str | None:
         """Return the current input source."""
-        return self._current_source
+        if custom_name := self._physical_to_name.get(self._source):
+            return f"{custom_name} ({self._source})"
+        return self._source
 
     @property
     def source_list(self) -> list[str]:
@@ -400,164 +389,132 @@ class LexiconMediaPlayer(MediaPlayerEntity):
     def extra_state_attributes(self) -> dict:
         """Return additional state attributes."""
         attrs = {
-            "ready": self._ready  # Always include ready status
+            "ready": self._ready,  # Always include ready status
+            "connection_status": self._client.link.value,
         }
-        
-        # Connection status tracking
-        if self._last_successful_poll:
-            time_since = datetime.now() - self._last_successful_poll
-            attrs["last_update"] = self._last_successful_poll.strftime("%H:%M:%S")
-            attrs["seconds_since_update"] = int(time_since.total_seconds())
-            # Connection status indicator
-            if time_since.total_seconds() > 120:  # 2 minutes without update
-                attrs["connection_status"] = "Stale"
-            else:
-                attrs["connection_status"] = "OK"
-        else:
-            attrs["connection_status"] = "Unknown"
-        
-        # Add integer volume (0-99) for easier use in automations
-        if self._volume_level is not None:
-            attrs["volume_int"] = int(self._volume_level * 99)
-        
-        # Audio status
+        if self._last_check:
+            attrs["last_update"] = self._last_check.strftime("%H:%M:%S")
+        # Integer volume (0-99) for easier use in automations
+        if self._volume is not None:
+            attrs["volume_int"] = self._volume
         if self._audio_format:
             attrs["audio_format"] = self._audio_format
-        if self._decode_mode:
-            attrs["decode_mode"] = self._decode_mode
+        if decode_mode := self._decode_2ch or self._decode_mch:
+            attrs["decode_mode"] = decode_mode
         if self._sample_rate:
             attrs["sample_rate"] = self._sample_rate
         if self._direct_mode is not None:
             attrs["direct_mode"] = self._direct_mode
-            
         return attrs
+
+    # ==================== Commands ====================
+
+    async def _async_command(self, name: str, action: Callable) -> None:
+        """Run a command. It has priority over the Lexicon app."""
+        async with self._command_lock:
+            try:
+                await self._client.ensure_connected()
+                if not await action():
+                    _LOGGER.error("%s was not confirmed by the receiver", name)
+            except LexiconError as err:
+                _LOGGER.error("%s failed: %s", name, err)
+
+    async def _async_wait_until(self, condition: Callable[[], bool], limit: float) -> bool:
+        """Wait until reports from the receiver fulfil the condition."""
+        end = time.monotonic() + limit
+        while not condition():
+            if time.monotonic() >= end:
+                return False
+            await asyncio.sleep(0.05)
+        return True
+
+    async def _async_is_on(self) -> bool:
+        """Ask for the power state; the receiver only knows a power TOGGLE."""
+        # A receiver that is on always answers, so silence means off
+        return bool(await self._client.query_power())
 
     async def async_turn_on(self) -> None:
         """Turn the media player on."""
-        _LOGGER.info("Turning ON Lexicon (via power toggle)")
-        
-        async def do_power_on():
-            """Inner function: actual power on logic."""
-            # Set 10s boot timer and optimistic state (relay clicks at ~6s, need stabilization)
-            self._power_transition_until = datetime.now() + timedelta(seconds=10)
-            self._state = MediaPlayerState.ON
-            self._ready = False
-            self.async_write_ha_state()
-            _LOGGER.debug("Boot timer set for 10 seconds, optimistic state=ON")
 
-            if await self._protocol.power_on():
-                _LOGGER.info("Power ON command sent successfully")
-                # Schedule poll in 11s (after 10s boot timer + 1s margin) to set ready flag
-                self._schedule_next_poll(11)
+        async def action() -> bool:
+            if self._boot_task:
+                _LOGGER.debug("Power ON ignored: receiver is already starting")
                 return True
-            else:
-                self._state = MediaPlayerState.OFF
-                self._ready = False
-                self._power_transition_until = None
-                self.async_write_ha_state()
-                _LOGGER.error("Failed to turn ON - check connection and RS232 Control setting")
-                return False
-        
-        result = await self._execute_with_connection(do_power_on, "turn_on")
-        if not result:
-            _LOGGER.error("Power ON failed")
+            if await self._async_is_on():
+                if self._boot_task is None and not self._ready:
+                    await self._async_refresh()
+                _LOGGER.debug("Power ON skipped: receiver is already on")
+                return True
+            self._start_boot(commanded=True)
+            self.async_write_ha_state()
+            # The boot sequence verifies the result, so never toggle twice
+            if not await self._client.send_rc5(RC5_POWER_TOGGLE, PROTOCOL_CMD_POWER):
+                _LOGGER.warning("Power ON not confirmed, checking after the boot time")
+            return True
+
+        await self._async_command("Power ON", action)
 
     async def async_turn_off(self) -> None:
         """Turn the media player off."""
-        _LOGGER.info("Turning OFF Lexicon (via power toggle)")
-        
-        async def do_power_off():
-            """Inner function: actual power off logic."""
-            # Set power transition lock for 5 seconds (OFF is faster than ON)
-            self._power_transition_until = datetime.now() + timedelta(seconds=5)
-            
-            if await self._protocol.power_off():
-                self._state = MediaPlayerState.OFF
-                self._ready = False
-                self._volume_level = None
-                self._current_source = None
+        if self._boot_task:
+            # A toggle during the boot sequence would not be reliable
+            await self._async_wait_until(lambda: self._boot_task is None, BOOT_LIMIT + 5)
+
+        async def action() -> bool:
+            if not await self._async_is_on():
+                _LOGGER.debug("Power OFF skipped: receiver is already off")
+                self._set_off()
                 self.async_write_ha_state()
-                _LOGGER.info("Lexicon turned OFF successfully")
                 return True
-            else:
-                # If command failed, clear lock
-                self._power_transition_until = None
-                _LOGGER.error("Failed to turn OFF - check connection and RS232 Control setting")
+            await self._client.send_rc5(RC5_POWER_TOGGLE, PROTOCOL_CMD_POWER)
+            if await self._async_wait_until(
+                lambda: self._state == MediaPlayerState.OFF, 5
+            ):
+                return True
+            # No report: ask, but never toggle a second time
+            if await self._async_is_on():
                 return False
-        
-        result = await self._execute_with_connection(do_power_off, "turn_off")
-        if not result:
-            _LOGGER.error("Power OFF failed")
+            self._set_off()
+            self.async_write_ha_state()
+            return True
+
+        await self._async_command("Power OFF", action)
 
     async def async_volume_up(self) -> None:
         """Volume up the media player."""
-        async def do_volume_up():
-            """Inner function: actual volume up logic."""
-            if await self._protocol.volume_up():
-                # Query new volume after short delay
-                await asyncio.sleep(0.3)
-                volume = await self._protocol.get_volume()
-                if volume is not None:
-                    self._volume_level = round(volume / 99.0, 2)
-                    self.async_write_ha_state()
-                return True
-            return False
-        
-        await self._execute_with_connection(do_volume_up, "volume_up")
+        await self._async_command(
+            "Volume up",
+            lambda: self._client.send_rc5(RC5_VOLUME_UP, PROTOCOL_CMD_VOLUME),
+        )
 
     async def async_volume_down(self) -> None:
         """Volume down the media player."""
-        async def do_volume_down():
-            """Inner function: actual volume down logic."""
-            if await self._protocol.volume_down():
-                # Query new volume after short delay
-                await asyncio.sleep(0.3)
-                volume = await self._protocol.get_volume()
-                if volume is not None:
-                    self._volume_level = round(volume / 99.0, 2)
-                    self.async_write_ha_state()
-                return True
-            return False
-        
-        await self._execute_with_connection(do_volume_down, "volume_down")
+        await self._async_command(
+            "Volume down",
+            lambda: self._client.send_rc5(RC5_VOLUME_DOWN, PROTOCOL_CMD_VOLUME),
+        )
 
     async def async_set_volume_level(self, volume: float) -> None:
         """Set volume level, range 0..1."""
-        async def do_set_volume():
-            """Inner function: actual set volume logic."""
-            # Convert 0.0-1.0 to 0-99
-            lexicon_volume = int(volume * 99)
-            _LOGGER.debug("Setting volume to %d (%.2f)", lexicon_volume, volume)
-            
-            if await self._protocol.set_volume(lexicon_volume):
-                self._volume_level = round(volume, 2)
-                self.async_write_ha_state()
-                _LOGGER.info("Volume set to %d", lexicon_volume)
-                return True
-            else:
-                _LOGGER.error("Failed to set volume")
-                return False
-        
-        await self._execute_with_connection(do_set_volume, "set_volume")
+        await self._async_command(
+            "Set volume",
+            lambda: self._client.set_value(PROTOCOL_CMD_VOLUME, round(volume * 99)),
+        )
 
     async def async_mute_volume(self, mute: bool) -> None:
         """Mute the volume."""
-        async def do_mute():
-            """Inner function: actual mute logic."""
-            if mute:
-                if await self._protocol.mute_on():
-                    self._is_volume_muted = True
-            else:
-                if await self._protocol.mute_off():
-                    self._is_volume_muted = False
-            self.async_write_ha_state()
-            return True
-        
-        await self._execute_with_connection(do_mute, "mute_volume")
+
+        async def action() -> bool:
+            code = RC5_MUTE_ON if mute else RC5_MUTE_OFF
+            confirmed = await self._client.send_rc5(code, PROTOCOL_CMD_MUTE)
+            await self._client.query(PROTOCOL_CMD_MUTE)
+            return confirmed
+
+        await self._async_command("Mute", action)
 
     async def async_select_source(self, source: str) -> None:
         """Select input source."""
-        # STEP 1: Parse source string (BEFORE lock - no connection needed)
+        # Parse source string
         physical_input = None
         
         # Check if format is "Custom (PHYSICAL)"
@@ -575,7 +532,7 @@ class LexiconMediaPlayer(MediaPlayerEntity):
             _LOGGER.error("Unknown source: %s (available: %s)", source, self._source_list)
             return
         
-        # STEP 2: Validate and get RC5 code (BEFORE lock - no connection needed)
+        # Validate and get RC5 code
         if physical_input not in LEXICON_INPUTS:
             _LOGGER.error("Physical input %s not found in LEXICON_INPUTS", physical_input)
             return
@@ -583,32 +540,23 @@ class LexiconMediaPlayer(MediaPlayerEntity):
         input_code = LEXICON_INPUTS[physical_input]
         _LOGGER.debug("Selecting source %s (physical: %s, code: 0x%02X)", source, physical_input, input_code)
         
-        # STEP 3: Execute command with lock (connection required)
-        async def do_select_source():
-            """Inner function: actual source selection logic."""
-            if await self._protocol.select_input(input_code):
-                # Wait a moment for receiver to process input change
-                await asyncio.sleep(1)
-                
-                # Query new source immediately and update with correct format
-                new_source = await self._protocol.get_current_source()
-                if new_source:
-                    if new_source in self._physical_to_name:
-                        custom_name = self._physical_to_name[new_source]
-                        self._current_source = f"{custom_name} ({new_source})"
-                    else:
-                        self._current_source = new_source
-                else:
-                    # Assume source changed even if we can't verify
-                    self._current_source = source
-                
-                self.async_write_ha_state()
-                _LOGGER.info("Source selected: %s", source)
-                return True
-            return False
-        
-        await self._execute_with_connection(do_select_source, "select_source")
+        # RADIO switches between the two tuner inputs
+        targets = ("FM", "DAB") if physical_input == "RADIO" else (physical_input,)
 
-    async def async_update(self) -> None:
-        """Update the media player state (not used - we poll via timer)."""
-        pass
+        async def action() -> bool:
+            if physical_input != "RADIO":
+                await self._client.query(PROTOCOL_CMD_CURRENT_SOURCE, timeout=1.0)
+                if self._source == physical_input:
+                    _LOGGER.debug("Source %s is already selected", physical_input)
+                    return True
+            confirmed = await self._client.send_rc5(
+                input_code, PROTOCOL_CMD_CURRENT_SOURCE
+            )
+            if confirmed and await self._async_wait_until(
+                lambda: self._source in targets, 3
+            ):
+                return True
+            await self._client.query(PROTOCOL_CMD_CURRENT_SOURCE)
+            return self._source in targets
+
+        await self._async_command(f"Source {physical_input}", action)

@@ -6,6 +6,11 @@
 **Current Version:** v1.7.3
 **Target Version:** v2.0.0
 
+> **Superseded by v2.1.0 (December 2026).** The measurements and constraints below are still
+> valid, but the polling and connect-per-operation design is not. Its availability figures
+> assumed that the app reconnects by itself after an eviction, which it does not. v2.1.0 keeps
+> one connection open and listens. See CHANGELOG.md and "Connection Model" in README.md.
+
 ---
 
 ## REQUIREMENTS
